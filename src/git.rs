@@ -1,59 +1,52 @@
+use std::path::Path;
+
 use anyhow::{Context, Result};
-use git2::Repository;
+use git2::{Diff, DiffFindOptions, DiffOptions, ErrorCode, Index, Repository};
 
-/// Get the diff of staged changes
-pub fn get_staged_diff() -> Result<String> {
-    let repo = Repository::open(".")
-        .context("Failed to open git repository. Are you in a git project?")?;
+use crate::diff::{self, FileChange};
 
-    let mut diff_options = git2::DiffOptions::new();
-    
-    // Get the diff between HEAD and the index (staged changes)
-    let head = repo.head()?.peel_to_tree()?;
-    let diff = repo.diff_tree_to_index(
-        Some(&head),
-        None,
-        Some(&mut diff_options)
-    )?;
-
-    // Convert diff to a string
-    let mut diff_text = String::new();
-    diff.print(git2::DiffFormat::Patch, |_delta, _hunk, line| {
-        let content = std::str::from_utf8(line.content()).unwrap_or("");
-        diff_text.push_str(content);
-        true
-    })?;
-
-    if diff_text.is_empty() {
-        anyhow::bail!("No staged changes found. Use 'git add' to stage files first.");
-    }
-
-    Ok(diff_text)
+/// Find the repository containing the current directory, searching parent
+/// directories too, so precheck works from anywhere inside a project.
+pub fn open_repo() -> Result<Repository> {
+    Repository::discover(".").context("Failed to open git repository. Are you in a git project?")
 }
 
-/// Get list of staged files
-pub fn get_staged_files() -> Result<Vec<String>> {
-    let repo = Repository::open(".")
-        .context("Failed to open git repository")?;
+/// Diff between HEAD and the index (the staged changes).
+///
+/// In a repository with no commits yet, HEAD does not exist, so the index is
+/// compared against an empty tree instead: every staged file shows as added.
+pub fn staged_diff(repo: &Repository) -> Result<Diff<'_>> {
+    let head_tree = match repo.head() {
+        Ok(head) => Some(head.peel_to_tree()?),
+        Err(e) if e.code() == ErrorCode::UnbornBranch || e.code() == ErrorCode::NotFound => None,
+        Err(e) => return Err(e).context("Failed to read HEAD"),
+    };
 
-    let head = repo.head()?.peel_to_tree()?;
-    let mut diff_options = git2::DiffOptions::new();
-    let diff = repo.diff_tree_to_index(Some(&head), None, Some(&mut diff_options))?;
+    // During `git commit -a` or `git commit <paths>`, git stages into a
+    // temporary index and passes it to hooks in GIT_INDEX_FILE. libgit2 does
+    // not read that variable, so open it ourselves; otherwise the hook would
+    // review the wrong set of changes.
+    let index = match std::env::var_os("GIT_INDEX_FILE") {
+        Some(path) => Some(
+            Index::open(Path::new(&path))
+                .with_context(|| format!("Failed to open index {}", path.to_string_lossy()))?,
+        ),
+        None => None,
+    };
 
-    let mut files = Vec::new();
-    diff.foreach(
-        &mut |delta, _progress| {
-            if let Some(path) = delta.new_file().path() {
-                if let Some(path_str) = path.to_str() {
-                    files.push(path_str.to_string());
-                }
-            }
-            true
-        },
-        None,
-        None,
-        None,
-    )?;
+    let mut opts = DiffOptions::new();
+    let mut diff = repo
+        .diff_tree_to_index(head_tree.as_ref(), index.as_ref(), Some(&mut opts))
+        .context("Failed to diff HEAD against the index")?;
 
-    Ok(files)
+    // Report renames as renames rather than a delete plus an add.
+    diff.find_similar(Some(DiffFindOptions::new().renames(true)))?;
+    Ok(diff)
+}
+
+/// Open the repository and parse its staged changes in one step.
+pub fn staged_changes() -> Result<Vec<FileChange>> {
+    let repo = open_repo()?;
+    let diff = staged_diff(&repo)?;
+    diff::parse(&diff)
 }
